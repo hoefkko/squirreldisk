@@ -65,7 +65,7 @@ pub fn apply_ssh_options(c: &mut Command, host: &str) {
 }
 
 pub fn ssh_command(host: &str) -> Command {
-    let mut c = Command::new("ssh");
+    let mut c = Command::new(crate::sys::program("ssh"));
     apply_ssh_options(&mut c, host);
     c.args(["-C", host]);
     c
@@ -493,6 +493,16 @@ mod tests {
     fn quoting() {
         assert_eq!(sh_quote("a'b"), "'a'\\''b'");
         assert_eq!(unescape(&escape("a\tb\\c\nd")), "a\tb\\c\nd");
+    }
+
+    /// What remote scans, deletes and the duplicate finder really run: a bare
+    /// `ssh` is looked up by Windows in the app's own folder first.
+    #[cfg(windows)]
+    #[test]
+    fn ssh_is_not_started_by_bare_name() {
+        let c = ssh_command("sqd-test.invalid");
+        let p = std::path::Path::new(c.get_program());
+        assert!(p.is_absolute(), "ssh is started by bare name ({}): Windows looks in the app's folder first", p.display());
     }
 
     #[test]
