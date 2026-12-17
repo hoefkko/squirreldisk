@@ -38,9 +38,18 @@ impl Os {
 }
 
 /// Normalises a path for comparisons: forward slashes, no trailing slash,
-/// lower-case on Windows.
+/// lower-case and without the `\\?\` prefix on Windows.
 fn norm(p: &str, os: Os) -> String {
     let mut s = p.replace('\\', "/");
+    if os == Os::Windows {
+        // `\\?\C:\…` and `\\.\C:\…` are `C:\…`; `\\?\UNC\server\share` is `\\server\share`
+        if let Some(rest) = s.strip_prefix("//?/").or_else(|| s.strip_prefix("//./")) {
+            s = match rest.get(..4).filter(|u| u.eq_ignore_ascii_case("unc/")) {
+                Some(_) => format!("//{}", &rest[4..]),
+                None => rest.to_string(),
+            };
+        }
+    }
     while s.len() > 1 && s.ends_with('/') && !(os == Os::Windows && s.len() == 3) {
         s.pop();
     }
@@ -70,12 +79,99 @@ pub struct Rules {
     /// Content of these requires caution.
     caution_trees: Vec<String>,
     os: Os,
+    /// The rules of this computer ([`Rules::current`]): paths can be looked
+    /// up on its disks, to resolve short (8.3) names on Windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    local: bool,
+}
+
+/// At the root of every Windows drive: the recycle bin, restore points and
+/// the page files.
+const WINDOWS_ANY_DRIVE: [&str; 5] = ["$recycle.bin", "system volume information", "pagefile.sys", "hiberfil.sys", "swapfile.sys"];
+
+/// `path` with short (8.3) names such as `PROGRA~1` replaced by the real
+/// ones, as far as the path exists; unchanged otherwise.
+#[cfg(windows)]
+fn long_path(path: &str) -> String {
+    if !path.contains('~') {
+        return path.to_string();
+    }
+    let mut head = path.replace('/', "\\");
+    let mut tail: Vec<String> = Vec::new();
+    loop {
+        if let Some(mut long) = long_name(&head) {
+            for part in tail.iter().rev() {
+                if !long.ends_with('\\') {
+                    long.push('\\');
+                }
+                long.push_str(part);
+            }
+            return long;
+        }
+        // the last part doesn't exist: resolve what comes before it
+        match head.rfind('\\') {
+            Some(i) if i > 2 => {
+                tail.push(head[i + 1..].to_string());
+                head.truncate(i);
+            }
+            _ => return path.to_string(),
+        }
+    }
+}
+
+/// The long form of an existing path. Only reads names.
+#[cfg(windows)]
+fn long_name(path: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: a null-terminated input and an output buffer of the size given.
+        let n = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            return Some(String::from_utf16_lossy(&buf[..n]));
+        }
+        buf.resize(n + 1, 0);
+    }
 }
 
 impl Rules {
+    /// Protects one Windows installation: its drive, the Windows folder,
+    /// the program folders and the shared data folder. Anything that isn't
+    /// a full path on a drive is left out.
+    fn protect_windows(&mut self, drive: &str, windows: &str, program_files: &[&str], program_data: &str) {
+        let folder = |s: &str| Some(norm(s, Os::Windows)).filter(|n| n.len() > 3 && n.as_bytes()[1] == b':' && n.as_bytes()[2] == b'/');
+        // "c:/"
+        if let Some(d) = Some(norm(drive, Os::Windows)).filter(|n| n.len() == 3 && n.as_bytes()[1] == b':') {
+            for sub in ["recovery", "boot", "bootmgr"] {
+                self.forbidden_trees.push(format!("{d}{sub}"));
+            }
+            self.forbidden_exact.push(d.clone());
+            for sub in ["users", "users/public"] {
+                self.forbidden_exact.push(format!("{d}{sub}"));
+            }
+        }
+        if let Some(w) = folder(windows) {
+            self.forbidden_trees.push(w);
+        }
+        for pf in program_files.iter().filter_map(|p| folder(p)) {
+            self.forbidden_trees.push(format!("{pf}/windowsapps"));
+            self.forbidden_exact.push(pf.clone());
+            self.caution_trees.push(pf);
+        }
+        if let Some(pd) = folder(program_data) {
+            self.forbidden_trees.push(format!("{pd}/microsoft"));
+            self.forbidden_exact.push(pd.clone());
+            self.caution_trees.push(pd);
+        }
+    }
+
     pub fn for_os(os: Os, home: Option<&str>) -> Rules {
         let h = home.map(|h| norm(h, os));
-        let mut r = Rules { forbidden_trees: vec![], forbidden_exact: vec![], caution_trees: vec![], os };
+        let mut r = Rules { forbidden_trees: vec![], forbidden_exact: vec![], caution_trees: vec![], os, local: false };
         let t = |v: &mut Vec<String>, items: &[&str]| v.extend(items.iter().map(|s| norm(s, os)));
         match os {
             Os::Mac | Os::Linux => {
@@ -115,19 +211,8 @@ impl Rules {
                 }
             }
             Os::Windows => {
-                t(
-                    &mut r.forbidden_trees,
-                    &[
-                        "C:/Windows", "C:/Program Files/WindowsApps", "C:/System Volume Information", "C:/Recovery",
-                        "C:/Boot", "C:/pagefile.sys", "C:/hiberfil.sys", "C:/swapfile.sys", "C:/bootmgr",
-                        "C:/$Recycle.Bin", "C:/ProgramData/Microsoft",
-                    ],
-                );
-                t(
-                    &mut r.forbidden_exact,
-                    &["C:/", "C:/Program Files", "C:/Program Files (x86)", "C:/ProgramData", "C:/Users", "C:/Users/Public"],
-                );
-                t(&mut r.caution_trees, &["C:/Program Files", "C:/Program Files (x86)", "C:/ProgramData"]);
+                // the usual places; `current` adds where this Windows really is
+                r.protect_windows("C:", "C:/Windows", &["C:/Program Files", "C:/Program Files (x86)"], "C:/ProgramData");
                 if let Some(h) = &h {
                     r.forbidden_exact.push(h.clone());
                     for sub in ["AppData", "AppData/Local", "AppData/Roaming", "AppData/LocalLow", "Documents", "Desktop", "Downloads", "Pictures"] {
@@ -143,7 +228,20 @@ impl Rules {
 
     pub fn current() -> Rules {
         let home = crate::settings::home_dir().map(|h| h.to_string_lossy().into_owned());
+        #[cfg(windows)]
+        let home = home.map(|h| long_path(&h));
         let mut r = Rules::for_os(Os::current(), home.as_deref());
+        r.local = true;
+        // Windows isn't always on C: its own environment says where it is.
+        #[cfg(windows)]
+        {
+            let var = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()).filter(|v| !v.is_empty());
+            let windows = var("SystemRoot").map(|w| long_path(&w)).unwrap_or_default();
+            let drive = var("SystemDrive").unwrap_or_else(|| windows.chars().take(2).collect());
+            let program_files: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"].iter().filter_map(|k| var(k)).map(|p| long_path(&p)).collect();
+            let program_data = var("ProgramData").map(|p| long_path(&p)).unwrap_or_default();
+            r.protect_windows(&drive, &windows, &program_files.iter().map(String::as_str).collect::<Vec<_>>(), &program_data);
+        }
         // Never delete ourselves.
         if let Ok(exe) = std::env::current_exe() {
             r.forbidden_trees.push(norm(&exe.to_string_lossy(), r.os));
@@ -152,6 +250,11 @@ impl Rules {
     }
 
     pub fn check(&self, path: &str) -> Verdict {
+        // `C:\PROGRA~1` is `C:\Program Files`: compare the real names
+        #[cfg(windows)]
+        let long = if self.local && self.os == Os::Windows { long_path(path) } else { path.to_string() };
+        #[cfg(windows)]
+        let path = long.as_str();
         let p = norm(path, self.os);
         if p.is_empty() {
             return Verdict::Forbidden("empty path".into());
@@ -160,6 +263,15 @@ impl Rules {
         let depth = p.trim_matches('/').split('/').filter(|s| !s.is_empty()).count();
         if depth == 0 || (self.os == Os::Windows && p.len() <= 3) {
             return Verdict::Forbidden("this is the root of a disk".into());
+        }
+        if self.os == Os::Windows {
+            let b = p.as_bytes();
+            if b.len() > 3 && b[1] == b':' && b[2] == b'/' {
+                let first = p[3..].split('/').next().unwrap_or("");
+                if WINDOWS_ANY_DRIVE.contains(&first) {
+                    return Verdict::Forbidden(format!("protected system location ({}{first})", &p[..3]));
+                }
+            }
         }
         if self.os != Os::Windows {
             if (p.starts_with("/Volumes/") && depth == 2) || (p.starts_with("/mnt/") && depth == 2) || (p.starts_with("/media/") && depth <= 3) {
@@ -223,5 +335,100 @@ mod tests {
         assert!(matches!(r.check("C:\\Program Files\\Foo"), Verdict::Caution(_)));
         assert_eq!(r.check("C:\\Users\\Me\\Videos\\x.mp4"), Verdict::Ok);
         assert_eq!(r.check("D:\\stuff"), Verdict::Ok);
+    }
+
+    /// `\\?\C:\…` is the same place as `C:\…` (Windows adds it to long
+    /// paths, and `canonicalize` always does).
+    #[test]
+    fn windows_long_path_prefix_is_still_protected() {
+        let r = Rules::for_os(Os::Windows, Some("C:\\Users\\Me"));
+        assert!(r.check(r"\\?\C:\").is_forbidden());
+        assert!(r.check(r"\\?\C:\Windows\System32").is_forbidden());
+        assert!(r.check(r"\\?\C:\Users\Me").is_forbidden());
+        assert!(matches!(r.check(r"\\?\C:\Program Files\Foo"), Verdict::Caution(_)));
+        assert_eq!(r.check(r"\\?\D:\stuff"), Verdict::Ok);
+    }
+
+    /// The recycle bin, restore points and the page file can be on any
+    /// drive, not only C:.
+    #[test]
+    fn windows_system_entries_on_any_drive() {
+        let r = Rules::for_os(Os::Windows, Some("C:\\Users\\Me"));
+        for p in [r"E:\$Recycle.Bin", r"E:\$Recycle.Bin\S-1-5-21\x", r"E:\System Volume Information", r"E:\pagefile.sys", r"E:\swapfile.sys", r"E:\hiberfil.sys"] {
+            assert!(r.check(p).is_forbidden(), "{p}");
+        }
+        // only at the root of a drive
+        assert_eq!(r.check(r"E:\stuff\pagefile.sys"), Verdict::Ok);
+    }
+
+    /// Windows installed on another drive. The rules must come from where
+    /// this Windows really is (its environment), not a fixed C:. Runs in
+    /// its own process because it changes environment variables; only asks
+    /// the rules, never deletes anything. Q: is a made-up drive, so not
+    /// even a real disk is looked at.
+    #[cfg(windows)]
+    #[test]
+    fn windows_on_another_drive_is_protected() {
+        const NAME: &str = "safety::tests::windows_on_another_drive_is_protected";
+        if !crate::testutil::is_isolated(NAME) {
+            let env: [(&str, &std::ffi::OsStr); 8] = [
+                ("SystemRoot", r"Q:\Windows".as_ref()),
+                ("windir", r"Q:\Windows".as_ref()),
+                ("SystemDrive", "Q:".as_ref()),
+                ("ProgramFiles", r"Q:\Program Files".as_ref()),
+                ("ProgramW6432", r"Q:\Program Files".as_ref()),
+                ("ProgramFiles(x86)", r"Q:\Program Files (x86)".as_ref()),
+                ("ProgramData", r"Q:\ProgramData".as_ref()),
+                ("ALLUSERSPROFILE", r"Q:\ProgramData".as_ref()),
+            ];
+            crate::testutil::run_isolated(NAME, &env);
+            return;
+        }
+        let r = Rules::current();
+        assert!(r.check(r"Q:\Windows").is_forbidden());
+        assert!(r.check(r"Q:\Windows\System32\drivers").is_forbidden());
+        assert!(r.check(r"Q:\Program Files").is_forbidden());
+        assert!(r.check(r"Q:\Program Files (x86)").is_forbidden());
+        assert!(matches!(r.check(r"Q:\Program Files\Foo"), Verdict::Caution(_)));
+        assert!(r.check(r"Q:\ProgramData").is_forbidden());
+        assert!(r.check(r"Q:\ProgramData\Microsoft\x").is_forbidden());
+        assert!(r.check(r"Q:\Recovery").is_forbidden());
+        assert!(r.check(r"Q:\Boot").is_forbidden());
+        // the usual places stay protected too
+        assert!(r.check(r"C:\Windows\System32").is_forbidden());
+        assert_eq!(r.check(r"Q:\Games\old"), Verdict::Ok);
+    }
+
+    /// Short (8.3) names such as `C:\PROGRA~1` are other spellings of the
+    /// same folders. Only reads names; skips when the drive has short
+    /// names turned off.
+    #[cfg(windows)]
+    #[test]
+    fn windows_short_names_are_still_protected() {
+        let long = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        let Some(short) = short_name(&long) else {
+            eprintln!("SKIPPED: {long} has no short name on this machine, so the case can't happen here");
+            return;
+        };
+        let r = Rules::current();
+        assert!(r.check(&short).is_forbidden(), "{short} is {long}");
+        assert!(r.check(&format!(r"{short}\WindowsApps")).is_forbidden(), "{short} is {long}");
+        // a part that doesn't exist (yet) after a short name
+        assert!(matches!(r.check(&format!(r"{short}\sqd-no-such-folder")), Verdict::Caution(_)), "{short} is {long}");
+    }
+
+    /// The short (8.3) name of `path`, if it has one.
+    #[cfg(windows)]
+    fn short_name(path: &str) -> Option<String> {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: a null-terminated input and an output buffer of the size given.
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 || n >= buf.len() {
+            return None;
+        }
+        let short = String::from_utf16_lossy(&buf[..n]);
+        (!short.eq_ignore_ascii_case(path)).then_some(short)
     }
 }
